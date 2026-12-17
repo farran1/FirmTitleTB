@@ -14,9 +14,14 @@
  *
  *   Title       required  Post headline
  *   Slug        required  URL path, e.g. "closing-costs-explained" -> /blog/closing-costs-explained
- *   Content     required  Post body. Blank line = new paragraph. Supports **bold**,
- *                         [link text](https://...), bare https:// links, "## Heading",
- *                         and lines starting with "- " for bullet lists.
+ *   Content     required  Post body, unless the row has a Doc link. Blank line = new
+ *                         paragraph. Supports **bold**, *italic*, [link text](https://...),
+ *                         bare https:// links, "## Heading", "- " bullet lines and
+ *                         "1. " numbered lines.
+ *   Doc         optional  Link to a Google Doc holding the post. When set, the post
+ *                         body (headings, bold, lists, links) is read from the Doc and
+ *                         the Content cell is ignored. The Doc's first "Title" or
+ *                         "Heading 1" line becomes the headline.
  *   Date        required  Publish date. Posts dated in the future stay hidden until
  *                         that day (America/New_York), so posts can be scheduled.
  *   Published   required  TRUE / checkbox ticked to publish.
@@ -46,6 +51,8 @@ const crypto = require('crypto');
 
 const SITE_URL = 'https://firmtitletb.com';
 const SITE_NAME = 'Firm Title TB';
+const GOOGLE_DOC_ID = /docs\.google\.com\/document\/(?:u\/\d+\/)?d\/([A-Za-z0-9_-]{20,})/;
+const DRIVE_FILE_ID = /drive\.google\.com\/(?:file\/d\/|open\?id=)([A-Za-z0-9_-]{20,})/;
 const DEFAULT_AUTHOR = 'Firm Title TB';
 const LOGO_URL = `${SITE_URL}/Firm%20Title%20logo%20-%20blue.jpg`;
 const PHONE_DISPLAY = '(813) 812-4949';
@@ -75,6 +82,7 @@ const COLUMN_ALIASES = {
   image: ['image', 'image url', 'cover', 'cover image', 'photo', 'featured image'],
   category: ['category', 'categories', 'type', 'topic'],
   author: ['author', 'by', 'written by'],
+  doc: ['doc', 'doc link', 'google doc', 'google doc link', 'document', 'post doc', 'doc url'],
 };
 // Column order of the original five-column sheet, used when headers aren't recognised.
 const LEGACY_ORDER = ['title', 'slug', 'content', 'date', 'published'];
@@ -137,13 +145,15 @@ async function withRetry(fn, attempts = 4) {
 
 const base64url = (input) => Buffer.from(input).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
 
-/** Exchanges a service-account key for a short-lived, read-only Sheets access token. */
+/** Exchanges a service-account key for a short-lived, read-only Sheets and Drive access token. */
+let cachedToken = null;
 async function getServiceAccountToken(credentials) {
+  if (cachedToken && cachedToken.email === credentials.client_email) return cachedToken.token;
   const now = Math.floor(Date.now() / 1000);
   const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const claims = base64url(JSON.stringify({
     iss: credentials.client_email,
-    scope: 'https://www.googleapis.com/auth/spreadsheets.readonly',
+    scope: 'https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/drive.readonly',
     aud: 'https://oauth2.googleapis.com/token',
     iat: now,
     exp: now + 600,
@@ -158,11 +168,12 @@ async function getServiceAccountToken(credentials) {
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) },
     body,
   }));
-  return JSON.parse(res).access_token;
+  const token = JSON.parse(res).access_token;
+  cachedToken = { email: credentials.client_email, token };
+  return token;
 }
 
-/** Reads a private sheet with a service account that has Viewer access to it. */
-async function fetchPrivateSheet(sheetId, sheetName, credentialsJson) {
+function parseCredentials(credentialsJson) {
   let credentials;
   try {
     credentials = JSON.parse(credentialsJson);
@@ -172,6 +183,12 @@ async function fetchPrivateSheet(sheetId, sheetName, credentialsJson) {
   if (!credentials.client_email || !credentials.private_key) {
     throw new Error('GOOGLE_SERVICE_ACCOUNT_JSON is missing client_email or private_key');
   }
+  return credentials;
+}
+
+/** Reads a private sheet with a service account that has Viewer access to it. */
+async function fetchPrivateSheet(sheetId, sheetName, credentialsJson) {
+  const credentials = parseCredentials(credentialsJson);
   const token = await getServiceAccountToken(credentials);
   const range = encodeURIComponent(`'${sheetName.replace(/'/g, "''")}'`);
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${range}` +
@@ -225,16 +242,145 @@ function parseGvizResponse(raw) {
   });
 }
 
+/* ------------------------------------------------------------------ Google Docs */
+
+/** Downloads a Google Doc as Markdown (Docs' own "Download → Markdown" export). */
+async function fetchDocMarkdown(docId, credentialsJson) {
+  if (credentialsJson) {
+    const credentials = parseCredentials(credentialsJson);
+    const token = await getServiceAccountToken(credentials);
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(docId)}/export?mimeType=text%2Fmarkdown`;
+    try {
+      return await withRetry(() => request(url, { headers: { Authorization: `Bearer ${token}` } }));
+    } catch (err) {
+      if (err.status === 403 || err.status === 404) {
+        throw new Error(`the website can't open it. Share the Doc (or its Drive folder) with ${credentials.client_email} as a Viewer, ` +
+          'and make sure the Google Drive API is enabled for the service account\'s project');
+      }
+      throw err;
+    }
+  }
+  const url = `https://docs.google.com/document/d/${encodeURIComponent(docId)}/export?format=md`;
+  let md;
+  try {
+    md = await withRetry(() => request(url));
+  } catch (err) {
+    if (err.status === 401 || err.status === 403 || err.status === 404) {
+      throw new Error('the website can\'t open it. In the Doc, click Share and set General access to "Anyone with the link" (Viewer)');
+    }
+    throw err;
+  }
+  if (/^\s*<(!doctype|html)/i.test(md)) {
+    throw new Error('Google returned a sign-in page. In the Doc, click Share and set General access to "Anyone with the link" (Viewer)');
+  }
+  return md;
+}
+
+/**
+ * Converts Google Docs' Markdown export into the blog's simple format: "## Heading",
+ * "- " bullets, "1. " numbered lines, **bold**, *italic* and [links](https://...).
+ * Returns { title, content }; title is the Doc's first top-level heading, if any.
+ */
+function docMarkdownToContent(markdown) {
+  let md = String(markdown).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  // Pasted or inline images come through as embedded data; the sheet's Image column handles covers.
+  md = md.replace(/^\s*\[[^\]]+\]:\s*<?data:[^\n]*$/gm, '')
+    .replace(/!\[[^\]]*\]\[[^\]]*\]/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '');
+
+  const out = [];
+  let title = '';
+  const push = (line, standalone) => {
+    if (standalone) out.push('', line, '');
+    else out.push(line);
+  };
+  for (let raw of md.split('\n')) {
+    // Hard line breaks inside a paragraph: trailing backslash or two spaces.
+    let line = raw.replace(/\\$/, '').replace(/[ \t]+$/, '');
+    const heading = line.match(/^\s*(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (heading) {
+      const text = unescapeMarkdown(heading[2].replace(/^\*\*(.+)\*\*$/, '$1').replace(/^\*(.+)\*$/, '$1')).trim();
+      if (!text) continue;
+      if (heading[1].length === 1 && !title && out.every((l) => !l.trim())) {
+        title = text;
+        continue;
+      }
+      push(`${heading[1].length <= 2 ? '##' : '###'} ${text}`, true);
+      continue;
+    }
+    const bullet = line.match(/^\s*[*+-]\s+(.*)$/);
+    if (bullet) { out.push(`- ${unescapeMarkdown(bullet[1])}`); continue; }
+    const numbered = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
+    if (numbered) { out.push(`${numbered[1]}. ${unescapeMarkdown(numbered[2])}`); continue; }
+    line = unescapeMarkdown(line.trim());
+    // Word users often make a heading by bolding a short line on its own.
+    const boldLine = line.match(/^\*\*([^*]{3,90})\*\*$/);
+    if (boldLine && !/[.!?:,;]$/.test(boldLine[1].trim())) {
+      push(`## ${boldLine[1].trim()}`, true);
+      continue;
+    }
+    push(line, false);
+  }
+  const content = out.join('\n')
+    // List items Docs separates with blank lines belong to one list.
+    .replace(/^(- .*)\n\n(?=- )/gm, '$1\n')
+    .replace(/^(\d+\. .*)\n\n(?=\d+\. )/gm, '$1\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { title, content };
+}
+
+/** Removes Markdown's backslash escapes (Docs writes "\\." , "\\-", "\\#" and so on). */
+function unescapeMarkdown(text) {
+  return String(text).replace(/\\([\\`*_{}\[\]()#+\-.!>|~=<])/g, '$1');
+}
+
+/**
+ * For each published row with a Doc link, downloads the Doc and stores its converted
+ * text on the row (row.__doc). A Doc that can't be read is reported, and the row falls
+ * back to its Content cell, if any.
+ */
+async function loadDocs(rows, { credentialsJson = process.env.GOOGLE_SERVICE_ACCOUNT_JSON, fetchDoc = fetchDocMarkdown } = {}) {
+  if (rows.length === 0) return rows;
+  const col = resolveColumns(rows[0].__order || Object.keys(rows[0]));
+  if (!col.doc) return rows;
+  for (const [i, row] of rows.entries()) {
+    const link = String(cellText(row[col.doc]) || '').trim();
+    if (!link || !isTruthy(cellValue(row[col.published]))) continue;
+    const label = `Row ${i + 2} ("${String(cellValue(row[col.title]) || '').trim() || link}")`;
+    const docId = (link.match(GOOGLE_DOC_ID) || [])[1];
+    if (!docId) {
+      row.__docError = true;
+      warn(DRIVE_FILE_ID.test(link)
+        ? `${label}: the Doc link points to a Word file in Drive. Open it, choose File → Save as Google Docs, and put the new link in the sheet`
+        : `${label}: the Doc column doesn't hold a Google Doc link (https://docs.google.com/document/d/…)`);
+      continue;
+    }
+    try {
+      row.__doc = docMarkdownToContent(await fetchDoc(docId, credentialsJson));
+      if (!row.__doc.content) {
+        row.__doc = null;
+        row.__docError = true;
+        warn(`${label}: the Google Doc is empty`);
+      }
+    } catch (err) {
+      row.__docError = true;
+      warn(`${label}: couldn't read the Google Doc — ${err.message}`);
+    }
+  }
+  return rows;
+}
+
 /* ------------------------------------------------------------------ rows -> posts */
 
 function resolveColumns(keys) {
-  const norm = (k) => String(k).toLowerCase().replace(/[_\s]+/g, ' ').trim();
+  const norm = (k) => String(k).toLowerCase().replace(/[_\s]+/g, ' ').replace(/[:*]+$/, '').trim();
   const map = {};
   for (const [field, aliases] of Object.entries(COLUMN_ALIASES)) {
     const hit = keys.find((k) => aliases.includes(norm(k)));
     if (hit) map[field] = hit;
   }
-  if (!map.title || !map.slug || !map.content) {
+  if (!map.title || !map.slug || (!map.content && !map.doc)) {
     // Fall back to the original A–E layout.
     LEGACY_ORDER.forEach((field, i) => {
       if (keys[i] !== undefined) map[field] = keys[i];
@@ -328,13 +474,17 @@ function rowsToPosts(rows, today = todayInTimeZone()) {
     const rowNum = i + 2; // +1 for header, +1 for 1-based rows
     const title = String(cellValue(get(row, 'title'))).trim();
     const rawSlug = cellValue(get(row, 'slug'));
-    const content = String(cellValue(get(row, 'content')) || '').replace(/\r\n?/g, '\n').trim();
+    const cellContent = String(cellValue(get(row, 'content')) || '').replace(/\r\n?/g, '\n').trim();
+    const content = row.__doc ? row.__doc.content : cellContent;
     if (!title && !rawSlug && !content) return; // blank row
     if (!isTruthy(cellValue(get(row, 'published')))) return;
 
     const label = `Row ${rowNum} ("${title || rawSlug}")`;
     if (!title) return warn(`${label} is published but has no Title — skipped`);
-    if (!content) return warn(`${label} is published but has no Content — skipped`);
+    if (!content) {
+      return warn(row.__docError ? `${label}: skipped because its Google Doc couldn't be read (see above)`
+        : `${label} is published but has no Content — skipped`);
+    }
 
     const slug = normalizeSlug(rawSlug || title);
     if (!slug) return warn(`${label} has an unusable Slug — skipped`);
@@ -352,6 +502,7 @@ function rowsToPosts(rows, today = todayInTimeZone()) {
 
     const post = {
       title,
+      headline: row.__doc ? row.__doc.title : '',
       slug,
       content,
       date,
@@ -451,9 +602,9 @@ function enrichPosts(posts) {
       titleCounts.get(post.title.toLowerCase()) > 1 ||
       post.title.trim().split(/\s+/).length === 1 ||
       (category === CLOSINGS && !/\d/.test(post.title));
-    let displayTitle = post.title;
+    let displayTitle = post.headline || post.title;
     let body = post.content;
-    if (isLabel) {
+    if (isLabel && !post.headline) {
       const headline = headlineFromContent(post.content);
       if (headline) {
         displayTitle = headline.text;
@@ -508,7 +659,9 @@ function plainText(content) {
   return String(content)
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*(?=\S)([^*\n]+?)(?<=\S)\*/g, '$1')
     .replace(/^#{1,3}\s+/gm, '')
+    .replace(/^\s*(?:[-*]|\d+[.)])\s+/gm, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -545,9 +698,9 @@ function rfc822(date) {
   return new Date(`${date}T12:00:00Z`).toUTCString();
 }
 
-/** Inline formatting: links, bare URLs and **bold**. Everything else is escaped. */
+/** Inline formatting: links, bare URLs, **bold** and *italic*. Everything else is escaped. */
 function renderInline(text) {
-  const pattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"]+[^\s<>".,;:!?)'])|\*\*([^*\n]+)\*\*/g;
+  const pattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"]+[^\s<>".,;:!?)'])|\*\*([^*\n]+)\*\*|\*(?=\S)([^*\n]+?)(?<=\S)\*/g;
   let out = '';
   let last = 0;
   let m;
@@ -555,7 +708,8 @@ function renderInline(text) {
     out += escapeHtml(text.slice(last, m.index));
     if (m[1] !== undefined) out += link(m[2], escapeHtml(m[1]));
     else if (m[3] !== undefined) out += link(m[3], escapeHtml(m[3].replace(/^https?:\/\/(www\.)?/, '')));
-    else out += `<strong>${escapeHtml(m[4])}</strong>`;
+    else if (m[4] !== undefined) out += `<strong>${escapeHtml(m[4])}</strong>`;
+    else out += `<em>${escapeHtml(m[5])}</em>`;
     last = pattern.lastIndex;
   }
   return out + escapeHtml(text.slice(last));
@@ -598,6 +752,10 @@ function contentToHtml(content) {
       if (listing) return listing;
       if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
         return `<ul>\n${lines.map((l) => `  <li>${renderInline(l.replace(/^\s*[-*]\s+/, ''))}</li>`).join('\n')}\n</ul>`;
+      }
+      if (lines.every((l) => /^\s*\d+[.)]\s+/.test(l))) {
+        const start = parseInt(lines[0], 10);
+        return `<ol${start > 1 ? ` start="${start}"` : ''}>\n${lines.map((l) => `  <li>${renderInline(l.replace(/^\s*\d+[.)]\s+/, ''))}</li>`).join('\n')}\n</ol>`;
       }
       if (lines.every((l) => /^(\s*#[\p{L}\p{N}_]+)+\s*$/u.test(l))) {
         return `<p class="hashtags">${escapeHtml(lines.join(' ').replace(/\s+/g, ' ').trim())}</p>`;
@@ -1186,7 +1344,7 @@ async function loadRows() {
 }
 
 async function main() {
-  const rows = await loadRows();
+  const rows = await loadDocs(await loadRows());
   const posts = rowsToPosts(rows);
   console.log(`Found ${posts.length} published posts`);
 
@@ -1216,6 +1374,8 @@ module.exports = {
   parseGvizResponse,
   valuesToRows,
   rowsToPosts,
+  loadDocs,
+  docMarkdownToContent,
   parseDate,
   normalizeSlug,
   normalizeImageUrl,

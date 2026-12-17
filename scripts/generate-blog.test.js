@@ -167,3 +167,78 @@ test('blog addresses end in a slash, matching how GitHub Pages serves them', () 
   assert.ok(blog.generateFeed(posts).includes('<link>https://firmtitletb.com/blog/a/</link>'));
   assert.ok(blog.updateSitemapXml('<urlset>\n</urlset>\n', posts).includes('<loc>https://firmtitletb.com/blog/b/</loc>'));
 });
+
+/* ---------------------------------------------------------------- Google Doc posts */
+
+// Shaped like Google Docs' "Download → Markdown" export of a post written in Word.
+const DOC_MARKDOWN = [
+  '# The Ultimate Christmas Gift: Protect Your Florida Home',
+  '',
+  'The best gift you can give your family this year won\u2019t need wrapping paper\\.',
+  '',
+  '## Why Probate Is the Gift Nobody Wants',
+  '',
+  'Here\u2019s what your family may face:',
+  '',
+  '1. **Time\\.** Probate often takes many months\\.',
+  '2. **Cost\\.** Fees come out of what you leave behind\\.',
+  '',
+  '**Check Your List Twice**',
+  '',
+  '* Married? Your spouse likely needs to sign\\.',
+  '* It *only* covers this one property\\.',
+  '',
+  'Call 813\\.812\\.4949 or visit [our site](https://firmtitletb.com/)\\.  ',
+  '![][image1]',
+  '',
+  '[image1]: <data:image/png;base64,iVBORw0KGgo=>',
+].join('\n');
+
+test('Google Doc markdown becomes the blog format, keeping headings, lists, bold and italics', () => {
+  const { title, content } = blog.docMarkdownToContent(DOC_MARKDOWN);
+  assert.equal(title, 'The Ultimate Christmas Gift: Protect Your Florida Home');
+  assert.doesNotMatch(content, /data:image|\\\.|# The Ultimate/);
+  const html = blog.contentToHtml(content);
+  assert.match(html, /<h2>Why Probate Is the Gift Nobody Wants<\/h2>/);
+  assert.match(html, /<h2>Check Your List Twice<\/h2>/);
+  assert.match(html, /<ol>\n  <li><strong>Time.<\/strong> Probate often takes many months.<\/li>\n  <li><strong>Cost.<\/strong>/);
+  assert.match(html, /<ul>\n  <li>Married\? Your spouse likely needs to sign.<\/li>\n  <li>It <em>only<\/em> covers/);
+  assert.match(html, /Call 813.812.4949 or visit <a href="https:\/\/firmtitletb.com\/">our site<\/a>\./);
+});
+
+test('rows with a Doc link read the post from the Doc; its title line becomes the headline', async () => {
+  const rows = [
+    { Title: "A Gift for Your Heirs - Scott's Blog", Slug: 'lady-bird-deed', Doc: 'https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz012345/edit', Content: '', Date: '2026-05-01', Published: true },
+    { Title: 'Plain post', Slug: 'plain', Doc: '', Content: 'From the sheet', Date: '2026-05-02', Published: true },
+    { Title: 'Draft', Slug: 'draft', Doc: 'https://docs.google.com/document/d/1ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ/edit', Content: '', Date: '2026-05-03', Published: false },
+  ].map((r) => ({ ...r, __order: Object.keys(r) }));
+  const fetched = [];
+  await blog.loadDocs(rows, { credentialsJson: '', fetchDoc: async (id) => { fetched.push(id); return DOC_MARKDOWN; } });
+  assert.deepEqual(fetched, ['1AbCdEfGhIjKlMnOpQrStUvWxYz012345']); // drafts aren't downloaded
+  const posts = blog.rowsToPosts(rows, '2026-06-01');
+  const doc = posts.find((p) => p.slug === 'lady-bird-deed');
+  assert.equal(doc.displayTitle, 'The Ultimate Christmas Gift: Protect Your Florida Home');
+  assert.match(doc.content, /^The best gift/);
+  assert.equal(posts.find((p) => p.slug === 'plain').content, 'From the sheet');
+});
+
+test('a Doc that cannot be read falls back to the Content cell, or is skipped with a clear warning', async () => {
+  const rows = [
+    { Title: 'Has backup', Slug: 'backup', Doc: 'https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz012345/edit', Content: 'Sheet text', Date: '2026-05-01', Published: true },
+    { Title: 'No backup', Slug: 'nobackup', Doc: 'https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz099999/edit', Content: '', Date: '2026-05-01', Published: true },
+    { Title: 'Word file', Slug: 'word', Doc: 'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0777/view', Content: '', Date: '2026-05-01', Published: true },
+  ].map((r) => ({ ...r, __order: Object.keys(r) }));
+  const before = blog.warnings.length;
+  await blog.loadDocs(rows, { credentialsJson: '', fetchDoc: async () => { throw new Error('not shared'); } });
+  const posts = blog.rowsToPosts(rows, '2026-06-01');
+  assert.deepEqual(posts.map((p) => p.slug), ['backup']);
+  assert.equal(posts[0].content, 'Sheet text');
+  const added = blog.warnings.slice(before).join('\n');
+  assert.match(added, /couldn't read the Google Doc — not shared/);
+  assert.match(added, /Save as Google Docs/);
+});
+
+test('sheets with only Title, Slug, Doc, Date and Published columns are recognised', () => {
+  const posts = toPosts([{ Title: 'A post', Slug: 'a-post', Doc: '', Date: '2026-05-01', Published: true, __doc: { title: '', content: 'Body' } }]);
+  assert.equal(posts[0].content, 'Body');
+});

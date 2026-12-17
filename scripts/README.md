@@ -14,13 +14,18 @@ One row per post. Row 1 holds the column names; the columns can be in any order.
 |-----------|----------|-------|
 | Title     | yes      | The headline Google shows. If it's just a label (lowercase, a repeat like "Development Update", or a closing without an address), the blog uses the post's first line as the headline instead. |
 | Slug      | yes      | The web address: `closing-costs-explained` becomes `/blog/closing-costs-explained`. Letters, numbers and dashes. Don't change it after publishing, or old links break. |
-| Content   | yes      | The post. A blank line starts a new paragraph. `**bold**`, `[link text](https://…)`, plain `https://` links, `## Heading` and `- ` bullet lines all work. |
+| Content   | yes*     | The post. A blank line starts a new paragraph. `**bold**`, `[link text](https://…)`, plain `https://` links, `## Heading` and `- ` bullet lines all work. *Not needed when the row has a Doc link.* |
+| Doc       | no       | Link to a Google Doc that holds the post. When it's filled in, the website reads the post from the Doc, keeping its headings, bold, italics, bullet and numbered lists and links, and ignores Content. The Doc's first line in the *Title* or *Heading 1* style becomes the headline. The Doc must be shared as *Anyone with the link → Viewer* (or, once the service account below is set up, shared with it). |
 | Date      | yes      | Publish date. A future date schedules the post: it goes live that morning. |
 | Published | yes      | Tick the checkbox (or type TRUE) to publish. Untick to take a post down. |
 | Excerpt   | no       | One or two sentences shown on the blog page and in Google and social previews. |
 | Image     | no       | An `https://` image link. Google Drive share links work if the image is shared publicly. |
 | Category  | no       | Topic filter on the blog page. If left blank, posts are sorted automatically into *Recent Closings*, *Tampa Bay Development*, *Firm News* or *Tips & Insights*. |
 | Author    | no       | Defaults to Firm Title TB. |
+
+**Long posts written in Word:** don't paste them into the sheet. Upload the Word file to
+Google Drive, open it with Google Docs (**File → Save as Google Docs**), and put that Doc's
+link in the **Doc** column. Edits to the Doc show on the site at the next hourly run.
 
 Closing posts that start with `CLOSED`, then an address line (the 📍 is optional), a `$price` line
 and a `beds | baths | sqft` line get a listing card and a price cover automatically.
@@ -42,13 +47,14 @@ sheet's sharing list is the access list. To keep that to Firm Title TB staff:
 2. **Let the website read the sheet privately** with a read-only Google service
    account, so drafts are never visible to the public:
    1. In [Google Cloud Console](https://console.cloud.google.com/), create (or pick)
-      a project and enable the **Google Sheets API**.
+      a project and enable the **Google Sheets API** and the **Google Drive API** (the Drive API lets it read posts kept in Google Docs).
    2. Under **IAM & Admin → Service Accounts**, create a service account (no roles
       needed). Open it, go to **Keys → Add key → Create new key → JSON**, and
       download the file.
    3. In the sheet, click **Share** and add the service account's email
       (`…@….iam.gserviceaccount.com`) as a **Viewer**. Viewer is read-only: the
-      website can never change the sheet.
+      website can never change the sheet. Do the same for the Drive folder that holds
+      the post Docs.
    4. In GitHub, go to **Settings → Secrets and variables → Actions** and add a
       secret named `GOOGLE_SERVICE_ACCOUNT_JSON` containing the whole JSON file.
       `GOOGLE_SHEET_ID` (and optionally `GOOGLE_SHEET_NAME`) stay as they are.
