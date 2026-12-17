@@ -43,6 +43,7 @@ jobs:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_SHEET_NAME: ${{ secrets.GOOGLE_SHEET_NAME || 'Sheet1' }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_BLOG_FOLDER_ID: ${{ secrets.GOOGLE_BLOG_FOLDER_ID }}
           BLOG_ALLOW_SHRINK: ${{ inputs.allow_shrink && '1' || '0' }}
         run: node scripts/generate-blog.js
 

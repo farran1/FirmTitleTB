@@ -14,9 +14,14 @@
  *
  *   Title       required  Post headline
  *   Slug        required  URL path, e.g. "closing-costs-explained" -> /blog/closing-costs-explained
- *   Content     required  Post body. Blank line = new paragraph. Supports **bold**,
- *                         [link text](https://...), bare https:// links, "## Heading",
- *                         and lines starting with "- " for bullet lists.
+ *   Content     required  Post body, unless the row has a Doc link. Blank line = new
+ *                         paragraph. Supports **bold**, *italic*, [link text](https://...),
+ *                         bare https:// links, "## Heading", "- " bullet lines and
+ *                         "1. " numbered lines.
+ *   Doc         optional  Link to a Google Doc holding the post. When set, the post
+ *                         body (headings, bold, lists, links) is read from the Doc and
+ *                         the Content cell is ignored. The Doc's first "Title" or
+ *                         "Heading 1" line becomes the headline.
  *   Date        required  Publish date. Posts dated in the future stay hidden until
  *                         that day (America/New_York), so posts can be scheduled.
  *   Published   required  TRUE / checkbox ticked to publish.
@@ -30,6 +35,9 @@
  *   GOOGLE_SHEET_NAME   Tab name. Default "Sheet1".
  *   GOOGLE_SERVICE_ACCOUNT_JSON  Service-account key (the whole JSON file). When set,
  *                       the sheet is read privately through the Sheets API.
+ *   GOOGLE_BLOG_FOLDER_ID  Drive folder ("Publish") whose Word files are published as
+ *                       posts, alongside the sheet. Needs the service account, shared
+ *                       on the folder as a Viewer. See "Posts from a Word folder" below.
  *   BLOG_SOURCE_FILE    Read rows from a local JSON file (array of objects keyed by
  *                       header name) instead of the sheet. For local previews/tests.
  *   BLOG_ALLOW_SHRINK   Set to 1 to allow a run that would remove more than half of
@@ -40,12 +48,15 @@
 'use strict';
 
 const https = require('https');
+const zlib = require('zlib');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const SITE_URL = 'https://firmtitletb.com';
 const SITE_NAME = 'Firm Title TB';
+const GOOGLE_DOC_ID = /docs\.google\.com\/document\/(?:u\/\d+\/)?d\/([A-Za-z0-9_-]{20,})/;
+const DRIVE_FILE_ID = /drive\.google\.com\/(?:file\/d\/|open\?id=)([A-Za-z0-9_-]{20,})/;
 const DEFAULT_AUTHOR = 'Firm Title TB';
 const LOGO_URL = `${SITE_URL}/Firm%20Title%20logo%20-%20blue.jpg`;
 const PHONE_DISPLAY = '(813) 812-4949';
@@ -75,6 +86,7 @@ const COLUMN_ALIASES = {
   image: ['image', 'image url', 'cover', 'cover image', 'photo', 'featured image'],
   category: ['category', 'categories', 'type', 'topic'],
   author: ['author', 'by', 'written by'],
+  doc: ['doc', 'doc link', 'google doc', 'google doc link', 'document', 'post doc', 'doc url'],
 };
 // Column order of the original five-column sheet, used when headers aren't recognised.
 const LEGACY_ORDER = ['title', 'slug', 'content', 'date', 'published'];
@@ -116,6 +128,31 @@ function request(url, { method = 'GET', headers = {}, body, timeoutMs = 20000, r
   });
 }
 
+/** Like request(), for binary downloads (Word files). */
+function requestBuffer(url, { headers = {}, timeoutMs = 30000, redirects = 5 } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { headers: { 'User-Agent': 'FirmTitleTB-blog-generator', ...headers } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        if (redirects <= 0) return reject(new Error('Too many redirects'));
+        return resolve(requestBuffer(new URL(res.headers.location, url).toString(), { headers, timeoutMs, redirects: redirects - 1 }));
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        if (res.statusCode === 200) return resolve(Buffer.concat(chunks));
+        const err = new Error(`HTTP ${res.statusCode} from ${new URL(url).host}`);
+        err.status = res.statusCode;
+        reject(err);
+      });
+      res.on('error', reject);
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`Timed out after ${timeoutMs}ms`)));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 async function withRetry(fn, attempts = 4) {
   let lastErr;
   for (let i = 0; i < attempts; i++) {
@@ -137,13 +174,15 @@ async function withRetry(fn, attempts = 4) {
 
 const base64url = (input) => Buffer.from(input).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
 
-/** Exchanges a service-account key for a short-lived, read-only Sheets access token. */
+/** Exchanges a service-account key for a short-lived, read-only Sheets and Drive access token. */
+let cachedToken = null;
 async function getServiceAccountToken(credentials) {
+  if (cachedToken && cachedToken.email === credentials.client_email) return cachedToken.token;
   const now = Math.floor(Date.now() / 1000);
   const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const claims = base64url(JSON.stringify({
     iss: credentials.client_email,
-    scope: 'https://www.googleapis.com/auth/spreadsheets.readonly',
+    scope: 'https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/drive.readonly',
     aud: 'https://oauth2.googleapis.com/token',
     iat: now,
     exp: now + 600,
@@ -158,11 +197,12 @@ async function getServiceAccountToken(credentials) {
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) },
     body,
   }));
-  return JSON.parse(res).access_token;
+  const token = JSON.parse(res).access_token;
+  cachedToken = { email: credentials.client_email, token };
+  return token;
 }
 
-/** Reads a private sheet with a service account that has Viewer access to it. */
-async function fetchPrivateSheet(sheetId, sheetName, credentialsJson) {
+function parseCredentials(credentialsJson) {
   let credentials;
   try {
     credentials = JSON.parse(credentialsJson);
@@ -172,6 +212,12 @@ async function fetchPrivateSheet(sheetId, sheetName, credentialsJson) {
   if (!credentials.client_email || !credentials.private_key) {
     throw new Error('GOOGLE_SERVICE_ACCOUNT_JSON is missing client_email or private_key');
   }
+  return credentials;
+}
+
+/** Reads a private sheet with a service account that has Viewer access to it. */
+async function fetchPrivateSheet(sheetId, sheetName, credentialsJson) {
+  const credentials = parseCredentials(credentialsJson);
   const token = await getServiceAccountToken(credentials);
   const range = encodeURIComponent(`'${sheetName.replace(/'/g, "''")}'`);
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${range}` +
@@ -225,16 +271,424 @@ function parseGvizResponse(raw) {
   });
 }
 
+/* ------------------------------------------------------------------ Google Docs */
+
+/** Downloads a Google Doc as Markdown (Docs' own "Download → Markdown" export). */
+async function fetchDocMarkdown(docId, credentialsJson) {
+  if (credentialsJson) {
+    const credentials = parseCredentials(credentialsJson);
+    const token = await getServiceAccountToken(credentials);
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(docId)}/export?mimeType=text%2Fmarkdown`;
+    try {
+      return await withRetry(() => request(url, { headers: { Authorization: `Bearer ${token}` } }));
+    } catch (err) {
+      if (err.status === 403 || err.status === 404) {
+        throw new Error(`the website can't open it. Share the Doc (or its Drive folder) with ${credentials.client_email} as a Viewer, ` +
+          'and make sure the Google Drive API is enabled for the service account\'s project');
+      }
+      throw err;
+    }
+  }
+  const url = `https://docs.google.com/document/d/${encodeURIComponent(docId)}/export?format=md`;
+  let md;
+  try {
+    md = await withRetry(() => request(url));
+  } catch (err) {
+    if (err.status === 401 || err.status === 403 || err.status === 404) {
+      throw new Error('the website can\'t open it. In the Doc, click Share and set General access to "Anyone with the link" (Viewer)');
+    }
+    throw err;
+  }
+  if (/^\s*<(!doctype|html)/i.test(md)) {
+    throw new Error('Google returned a sign-in page. In the Doc, click Share and set General access to "Anyone with the link" (Viewer)');
+  }
+  return md;
+}
+
+/**
+ * Converts Google Docs' Markdown export into the blog's simple format: "## Heading",
+ * "- " bullets, "1. " numbered lines, **bold**, *italic* and [links](https://...).
+ * Returns { title, content }; title is the Doc's first top-level heading, if any.
+ */
+function docMarkdownToContent(markdown) {
+  let md = String(markdown).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  // Pasted or inline images come through as embedded data; the sheet's Image column handles covers.
+  md = md.replace(/^\s*\[[^\]]+\]:\s*<?data:[^\n]*$/gm, '')
+    .replace(/!\[[^\]]*\]\[[^\]]*\]/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '');
+
+  const out = [];
+  let title = '';
+  const push = (line, standalone) => {
+    if (standalone) out.push('', line, '');
+    else out.push(line);
+  };
+  for (let raw of md.split('\n')) {
+    // Hard line breaks inside a paragraph: trailing backslash or two spaces.
+    let line = raw.replace(/\\$/, '').replace(/[ \t]+$/, '');
+    const heading = line.match(/^\s*(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (heading) {
+      const text = unescapeMarkdown(heading[2].replace(/^\*\*(.+)\*\*$/, '$1').replace(/^\*(.+)\*$/, '$1')).trim();
+      if (!text) continue;
+      if (heading[1].length === 1 && !title && out.every((l) => !l.trim())) {
+        title = text;
+        continue;
+      }
+      push(`${heading[1].length <= 2 ? '##' : '###'} ${text}`, true);
+      continue;
+    }
+    const bullet = line.match(/^\s*[*+-]\s+(.*)$/);
+    if (bullet) { out.push(`- ${unescapeMarkdown(bullet[1])}`); continue; }
+    const numbered = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
+    if (numbered) { out.push(`${numbered[1]}. ${unescapeMarkdown(numbered[2])}`); continue; }
+    line = unescapeMarkdown(line.trim());
+    // Word users often make a heading by bolding a short line on its own.
+    const boldLine = line.match(/^\*\*([^*]{3,90})\*\*$/);
+    if (boldLine && !/[.!?:,;]$/.test(boldLine[1].trim())) {
+      push(`## ${boldLine[1].trim()}`, true);
+      continue;
+    }
+    push(line, false);
+  }
+  const content = out.join('\n')
+    // List items Docs separates with blank lines belong to one list.
+    .replace(/^(- .*)\n\n(?=- )/gm, '$1\n')
+    .replace(/^(\d+\. .*)\n\n(?=\d+\. )/gm, '$1\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { title, content };
+}
+
+/** Removes Markdown's backslash escapes (Docs writes "\\." , "\\-", "\\#" and so on). */
+function unescapeMarkdown(text) {
+  return String(text).replace(/\\([\\`*_{}\[\]()#+\-.!>|~=<])/g, '$1');
+}
+
+/**
+ * For each published row with a Doc link, downloads the Doc and stores its converted
+ * text on the row (row.__doc). A Doc that can't be read is reported, and the row falls
+ * back to its Content cell, if any.
+ */
+async function loadDocs(rows, { credentialsJson = process.env.GOOGLE_SERVICE_ACCOUNT_JSON, fetchDoc = fetchDocMarkdown } = {}) {
+  if (rows.length === 0) return rows;
+  const col = resolveColumns(rows[0].__order || Object.keys(rows[0]));
+  if (!col.doc) return rows;
+  for (const [i, row] of rows.entries()) {
+    const link = String(cellText(row[col.doc]) || '').trim();
+    if (!link || !isTruthy(cellValue(row[col.published]))) continue;
+    const label = `Row ${i + 2} ("${String(cellValue(row[col.title]) || '').trim() || link}")`;
+    const docId = (link.match(GOOGLE_DOC_ID) || [])[1];
+    if (!docId) {
+      row.__docError = true;
+      warn(DRIVE_FILE_ID.test(link)
+        ? `${label}: the Doc link points to a Word file in Drive. Open it, choose File → Save as Google Docs, and put the new link in the sheet`
+        : `${label}: the Doc column doesn't hold a Google Doc link (https://docs.google.com/document/d/…)`);
+      continue;
+    }
+    try {
+      row.__doc = docMarkdownToContent(await fetchDoc(docId, credentialsJson));
+      if (!row.__doc.content) {
+        row.__doc = null;
+        row.__docError = true;
+        warn(`${label}: the Google Doc is empty`);
+      }
+    } catch (err) {
+      row.__docError = true;
+      warn(`${label}: couldn't read the Google Doc — ${err.message}`);
+    }
+  }
+  return rows;
+}
+
+/* ------------------------------------------------------------------ Word files */
+
+/** Reads the files out of a .docx (a ZIP archive) as { name: Buffer }. */
+function unzip(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd === -1) throw new Error('not a Word (.docx) file');
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  const files = {};
+  for (let n = 0; n < count; n++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('damaged Word file');
+    const method = buf.readUInt16LE(p + 10);
+    const size = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const local = buf.readUInt32LE(p + 42);
+    const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const data = buf.subarray(start, start + size);
+    if (method === 0) files[name] = data;
+    else if (method === 8) files[name] = zlib.inflateRawSync(data);
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return files;
+}
+
+function decodeXml(text) {
+  return String(text).replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-f]+);/gi, (m, e) => {
+    const named = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }[e.toLowerCase()];
+    if (named) return named;
+    return String.fromCodePoint(e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10));
+  });
+}
+
+const xmlAttr = (xml, tag, attr = 'w:val') => {
+  const m = xml.match(new RegExp(`<${tag}\\b[^>]*\\b${attr}="([^"]*)"`));
+  return m ? m[1] : null;
+};
+/** True when a run property like <w:b/> is switched on (absent or w:val="false"/"0" means off). */
+const xmlFlag = (xml, tag) => {
+  const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?/?>`));
+  return Boolean(m) && !/w:val="(false|0|none)"/.test(m[0]);
+};
+
+/**
+ * Converts a Word document into the same Markdown shape as Google Docs' export, so
+ * docMarkdownToContent can finish the job: Title/Heading styles, bold and italic,
+ * bullet and numbered lists, links and line breaks.
+ */
+function docxToMarkdown(buf) {
+  const files = unzip(buf);
+  const doc = files['word/document.xml'];
+  if (!doc) throw new Error('not a Word (.docx) file');
+  const xml = doc.toString('utf8');
+  const stylesXml = files['word/styles.xml'] ? files['word/styles.xml'].toString('utf8') : '';
+  const numberingXml = files['word/numbering.xml'] ? files['word/numbering.xml'].toString('utf8') : '';
+  const relsXml = files['word/_rels/document.xml.rels'] ? files['word/_rels/document.xml.rels'].toString('utf8') : '';
+
+  const links = {};
+  for (const m of relsXml.matchAll(/<Relationship\b[^>]*>/g)) {
+    const id = (m[0].match(/\bId="([^"]+)"/) || [])[1];
+    const target = (m[0].match(/\bTarget="([^"]+)"/) || [])[1];
+    if (id && target && /^https?:/i.test(decodeXml(target))) links[id] = decodeXml(target);
+  }
+  // Styles: their display names (to spot Title / Heading N / List Bullet), and list numbering they carry.
+  const styles = {};
+  for (const m of stylesXml.matchAll(/<w:style\b[^>]*w:styleId="([^"]+)"[^>]*>([\s\S]*?)<\/w:style>/g)) {
+    styles[m[1]] = { name: (xmlAttr(m[2], 'w:name') || m[1]).toLowerCase(), numId: xmlAttr(m[2], 'w:numId') };
+  }
+  // Numbering: numId -> abstract list -> format (bullet or a number) of each level.
+  const abstractFormats = {};
+  for (const m of numberingXml.matchAll(/<w:abstractNum\b[^>]*w:abstractNumId="(\d+)"[^>]*>([\s\S]*?)<\/w:abstractNum>/g)) {
+    abstractFormats[m[1]] = {};
+    for (const lvl of m[2].matchAll(/<w:lvl\b[^>]*w:ilvl="(\d+)"[^>]*>([\s\S]*?)<\/w:lvl>/g)) {
+      abstractFormats[m[1]][lvl[1]] = xmlAttr(lvl[2], 'w:numFmt') || 'decimal';
+    }
+  }
+  const numFormats = {};
+  for (const m of numberingXml.matchAll(/<w:num\b[^>]*w:numId="(\d+)"[^>]*>([\s\S]*?)<\/w:num>/g)) {
+    numFormats[m[1]] = abstractFormats[xmlAttr(m[2], 'w:abstractNumId')] || {};
+  }
+
+  const body = (xml.match(/<w:body>([\s\S]*)<\/w:body>/) || [, xml])[1];
+  const counters = {};
+  const lines = [];
+  let lastList = null;
+  for (const pm of body.matchAll(/<w:p\b[^>]*?(?:\/>|>([\s\S]*?)<\/w:p>)/g)) {
+    const p = pm[1] || '';
+    const pPr = (p.match(/<w:pPr>([\s\S]*?)<\/w:pPr>/) || [, ''])[1];
+    const styleId = xmlAttr(pPr, 'w:pStyle');
+    const style = styles[styleId] || { name: String(styleId || '').toLowerCase() };
+
+    // Runs, in order, inside or outside hyperlinks.
+    let text = '';
+    const pieces = p.replace(/<w:pPr>[\s\S]*?<\/w:pPr>/, '');
+    for (const part of pieces.matchAll(/<w:hyperlink\b([^>]*)>([\s\S]*?)<\/w:hyperlink>|<w:r\b[^>]*>([\s\S]*?)<\/w:r>/g)) {
+      const runsXml = part[2] !== undefined ? part[2] : `<w:r>${part[3]}</w:r>`;
+      let chunk = '';
+      for (const r of runsXml.matchAll(/<w:r\b[^>]*>([\s\S]*?)<\/w:r>/g)) {
+        const rPr = (r[1].match(/<w:rPr>([\s\S]*?)<\/w:rPr>/) || [, ''])[1];
+        let t = '';
+        for (const bit of r[1].matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:tab\/>|<w:br\b[^>]*\/>|<w:(?:no)?BreakHyphen\/>/g)) {
+          if (bit[1] !== undefined) t += decodeXml(bit[1]);
+          else if (bit[0].startsWith('<w:tab')) t += ' ';
+          else if (bit[0].startsWith('<w:br')) t += '\n';
+          else t += '-';
+        }
+        if (!t) continue;
+        const bold = xmlFlag(rPr, 'w:b');
+        const italic = xmlFlag(rPr, 'w:i');
+        const core = t.replace(/\*/g, '\\*');
+        const m = core.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        if (!m[2] || (!bold && !italic)) { chunk += core; continue; }
+        const mark = bold && italic ? '***' : bold ? '**' : '*';
+        chunk += `${m[1]}${mark}${m[2]}${mark}${m[3]}`;
+      }
+      if (part[2] !== undefined) {
+        const rid = (part[1].match(/r:id="([^"]+)"/) || [])[1];
+        const label = chunk.replace(/\*+/g, '').trim();
+        chunk = links[rid] && label ? `[${label}](${links[rid]})` : chunk;
+      }
+      text += chunk;
+    }
+    text = text.replace(/\*\*\*\*/g, '').replace(/\*\*(\s*)\*\*/g, '$1');
+    if (!text.trim()) { lastList = null; lines.push(''); continue; }
+    const lineText = text.split('\n').map((l) => l.trim()).join('  \n');
+
+    const heading = style.name === 'title' ? 1 : (style.name.match(/^heading (\d)$/) || [])[1];
+    if (heading) {
+      lines.push('', `${'#'.repeat(Math.min(Number(heading) === 1 && style.name !== 'title' ? 2 : Number(heading), 3))} ${lineText.replace(/\*+/g, '')}`, '');
+      lastList = null;
+      continue;
+    }
+    const numId = xmlAttr(pPr, 'w:numId') || style.numId;
+    const ilvl = xmlAttr(pPr, 'w:ilvl') || '0';
+    let kind = null;
+    if (numId && numId !== '0') kind = ((numFormats[numId] || {})[ilvl] || 'decimal') === 'bullet' ? 'bullet' : 'number';
+    else if (/^list bullet/.test(style.name)) kind = 'bullet';
+    else if (/^list number/.test(style.name)) kind = 'number';
+    if (kind) {
+      const key = `${numId || style.name}:${ilvl}`;
+      if (kind === 'number') counters[key] = (counters[key] || 0) + 1;
+      if (lastList === null) lines.push('');
+      lines.push(kind === 'bullet' ? `- ${lineText}` : `${counters[key]}. ${lineText}`);
+      lastList = key;
+      continue;
+    }
+    if (lastList !== null) lines.push('');
+    lastList = null;
+    // Word users type "1.<tab>" by hand too; keep those as numbered lines.
+    lines.push(lineText, '');
+  }
+  return lines.join('\n');
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+/** "Dec 17, 2026", "December 17, 2026" or "12/17/2026", optionally followed by "· by Scott". */
+function parseDateLine(line) {
+  const clean = String(line).replace(/\*+/g, '').trim();
+  let m = clean.match(/^([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})(?:\s*[·|•\-–—].*)?$/);
+  if (m) {
+    const month = MONTHS.indexOf(m[1].slice(0, 3).toLowerCase());
+    return month === -1 ? null : ymd(Number(m[3]), month + 1, Number(m[2]));
+  }
+  m = clean.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s*[·|•\-–—].*)?$/);
+  return m ? ymd(Number(m[3]), Number(m[1]), Number(m[2])) : null;
+}
+
+function slugFromFileName(name) {
+  return String(name).replace(/\.(docx|doc)$/i, '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+}
+
+/**
+ * Turns a Word (or Google Docs) file from the Publish folder into a post. The headline is
+ * the Title-style line (or the file name); the web address comes from the file name; the
+ * date is a date line just under the headline, else the day the file was added to Drive.
+ */
+function fileToPost(file, markdown, today = todayInTimeZone()) {
+  const label = `"${file.name}" in the Publish folder`;
+  const { title: headline, content: converted } = docMarkdownToContent(markdown);
+  let content = converted;
+  let firstLine = '';
+  if (!headline) {
+    // No Title style: a short first line on its own is the headline.
+    const [first = '', ...rest] = content.split(/\n\s*\n/);
+    const line = first.replace(/^#+\s+/, '').replace(/\*+/g, '').trim();
+    if (!first.includes('\n') && line.length >= 10 && line.length <= 120 && !/[.,;:]$/.test(line) && rest.length) {
+      firstLine = line;
+      content = rest.join('\n\n');
+    }
+  }
+  const blocks = content.split(/\n\s*\n/);
+  let date = parseDateLine(blocks[0] || '');
+  if (date) content = blocks.slice(1).join('\n\n');
+  if (!date && file.createdTime) date = ymdInTimeZone(new Date(file.createdTime));
+  const slug = slugFromFileName(file.name);
+  const title = headline || firstLine || String(file.name).replace(/\.(docx|doc)$/i, '').trim();
+  if (!slug) return warn(`${label}: rename the file so it has letters or numbers — skipped`), null;
+  if (RESERVED_SLUGS.has(slug)) return warn(`${label}: that file name is reserved — rename it`), null;
+  if (!content.trim()) return warn(`${label} is empty — skipped`), null;
+  if (date > today) {
+    console.log(`Scheduled: /blog/${slug} goes live on ${date}`);
+    return null;
+  }
+  return {
+    title,
+    headline: title,
+    slug,
+    content: content.trim(),
+    date,
+    excerpt: '',
+    image: '',
+    category: FOLDER_CATEGORY,
+    author: FOLDER_AUTHOR,
+  };
+}
+
+const FOLDER_CATEGORY = "Scott's Blog";
+const FOLDER_AUTHOR = 'Scott Farrell';
+
+/** Lists the Word files and Google Docs in the Publish folder and converts each into a post. */
+async function loadFolderPosts(folderId, credentialsJson, today = todayInTimeZone()) {
+  if (!folderId) return [];
+  if (!credentialsJson) {
+    warn('GOOGLE_BLOG_FOLDER_ID is set but GOOGLE_SERVICE_ACCOUNT_JSON is not, so Word posts can\'t be read. See scripts/README.md.');
+    return [];
+  }
+  const credentials = parseCredentials(credentialsJson);
+  const token = await getServiceAccountToken(credentials);
+  const auth = { headers: { Authorization: `Bearer ${token}` } };
+  const q = encodeURIComponent(`'${folderId.replace(/'/g, "\\'")}' in parents and trashed = false`);
+  const files = [];
+  let pageToken = '';
+  do {
+    const url = `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true` +
+      `&fields=${encodeURIComponent('nextPageToken,files(id,name,mimeType,createdTime)')}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+    let res;
+    try {
+      res = JSON.parse(await withRetry(() => request(url, auth)));
+    } catch (err) {
+      if (err.status === 403 || err.status === 404) {
+        throw new Error(`The website can't open the Publish folder. Share the "Blog Posts" folder with ${credentials.client_email} as a Viewer, and enable the Google Drive API.`);
+      }
+      throw err;
+    }
+    files.push(...(res.files || []));
+    pageToken = res.nextPageToken || '';
+  } while (pageToken);
+
+  const posts = [];
+  for (const file of files) {
+    const isDocx = /\.docx$/i.test(file.name) || file.mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    const isGoogleDoc = file.mimeType === 'application/vnd.google-apps.document';
+    if (!isDocx && !isGoogleDoc) {
+      if (!/^application\/vnd\.google-apps\.folder$/.test(file.mimeType)) {
+        warn(`"${file.name}" in the Publish folder isn't a Word file${/\.doc$/i.test(file.name) ? ' (it\'s the old .doc format: in Word, use File → Save As → Word Document (.docx))' : ''} — skipped`);
+      }
+      continue;
+    }
+    try {
+      const markdown = isGoogleDoc
+        ? await fetchDocMarkdown(file.id, credentialsJson)
+        : docxToMarkdown(await withRetry(() => requestBuffer(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media&supportsAllDrives=true`, auth)));
+      const post = fileToPost(file, markdown, today);
+      if (post) posts.push(post);
+    } catch (err) {
+      warn(`"${file.name}" in the Publish folder couldn't be read — ${err.message}`);
+    }
+  }
+  console.log(`Found ${posts.length} published Word posts in the Publish folder`);
+  return posts;
+}
+
 /* ------------------------------------------------------------------ rows -> posts */
 
 function resolveColumns(keys) {
-  const norm = (k) => String(k).toLowerCase().replace(/[_\s]+/g, ' ').trim();
+  const norm = (k) => String(k).toLowerCase().replace(/[_\s]+/g, ' ').replace(/[:*]+$/, '').trim();
   const map = {};
   for (const [field, aliases] of Object.entries(COLUMN_ALIASES)) {
     const hit = keys.find((k) => aliases.includes(norm(k)));
     if (hit) map[field] = hit;
   }
-  if (!map.title || !map.slug || !map.content) {
+  if (!map.title || !map.slug || (!map.content && !map.doc)) {
     // Fall back to the original A–E layout.
     LEGACY_ORDER.forEach((field, i) => {
       if (keys[i] !== undefined) map[field] = keys[i];
@@ -286,6 +740,10 @@ function ymd(y, m, d) {
   return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
+function ymdInTimeZone(date) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: TIME_ZONE }).format(date);
+}
+
 function todayInTimeZone() {
   if (process.env.BLOG_TODAY) return process.env.BLOG_TODAY;
   // en-CA formats as YYYY-MM-DD.
@@ -317,9 +775,9 @@ function normalizeImageUrl(raw) {
   return url;
 }
 
-function rowsToPosts(rows, today = todayInTimeZone()) {
-  if (rows.length === 0) return [];
-  const keys = rows[0].__order || Object.keys(rows[0]);
+function rowsToPosts(rows, today = todayInTimeZone(), folderPosts = []) {
+  if (rows.length === 0 && folderPosts.length === 0) return [];
+  const keys = rows.length ? rows[0].__order || Object.keys(rows[0]) : [];
   const col = resolveColumns(keys);
   const get = (row, field) => (col[field] ? row[col[field]] : null);
 
@@ -328,13 +786,17 @@ function rowsToPosts(rows, today = todayInTimeZone()) {
     const rowNum = i + 2; // +1 for header, +1 for 1-based rows
     const title = String(cellValue(get(row, 'title'))).trim();
     const rawSlug = cellValue(get(row, 'slug'));
-    const content = String(cellValue(get(row, 'content')) || '').replace(/\r\n?/g, '\n').trim();
+    const cellContent = String(cellValue(get(row, 'content')) || '').replace(/\r\n?/g, '\n').trim();
+    const content = row.__doc ? row.__doc.content : cellContent;
     if (!title && !rawSlug && !content) return; // blank row
     if (!isTruthy(cellValue(get(row, 'published')))) return;
 
     const label = `Row ${rowNum} ("${title || rawSlug}")`;
     if (!title) return warn(`${label} is published but has no Title — skipped`);
-    if (!content) return warn(`${label} is published but has no Content — skipped`);
+    if (!content) {
+      return warn(row.__docError ? `${label}: skipped because its Google Doc couldn't be read (see above)`
+        : `${label} is published but has no Content — skipped`);
+    }
 
     const slug = normalizeSlug(rawSlug || title);
     if (!slug) return warn(`${label} has an unusable Slug — skipped`);
@@ -352,6 +814,7 @@ function rowsToPosts(rows, today = todayInTimeZone()) {
 
     const post = {
       title,
+      headline: row.__doc ? row.__doc.title : '',
       slug,
       content,
       date,
@@ -370,6 +833,14 @@ function rowsToPosts(rows, today = todayInTimeZone()) {
     if (title.length > 70) warn(`${label}: title is ${title.length} characters; Google shows about 60`);
     bySlug.set(key, post);
   });
+  for (const post of folderPosts) {
+    const key = post.slug.toLowerCase();
+    if (bySlug.has(key)) {
+      warn(`"${post.title}" in the Publish folder has the same web address as a sheet post (/blog/${post.slug}); rename the Word file — the sheet post was kept`);
+      continue;
+    }
+    bySlug.set(key, post);
+  }
 
   return enrichPosts([...bySlug.values()].sort((a, b) => b.date.localeCompare(a.date) || a.slug.localeCompare(b.slug)));
 }
@@ -451,9 +922,9 @@ function enrichPosts(posts) {
       titleCounts.get(post.title.toLowerCase()) > 1 ||
       post.title.trim().split(/\s+/).length === 1 ||
       (category === CLOSINGS && !/\d/.test(post.title));
-    let displayTitle = post.title;
+    let displayTitle = post.headline || post.title;
     let body = post.content;
-    if (isLabel) {
+    if (isLabel && !post.headline) {
       const headline = headlineFromContent(post.content);
       if (headline) {
         displayTitle = headline.text;
@@ -508,7 +979,9 @@ function plainText(content) {
   return String(content)
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*(?=\S)([^*\n]+?)(?<=\S)\*/g, '$1')
     .replace(/^#{1,3}\s+/gm, '')
+    .replace(/^\s*(?:[-*]|\d+[.)])\s+/gm, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -545,9 +1018,9 @@ function rfc822(date) {
   return new Date(`${date}T12:00:00Z`).toUTCString();
 }
 
-/** Inline formatting: links, bare URLs and **bold**. Everything else is escaped. */
+/** Inline formatting: links, bare URLs, **bold** and *italic*. Everything else is escaped. */
 function renderInline(text) {
-  const pattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"]+[^\s<>".,;:!?)'])|\*\*([^*\n]+)\*\*/g;
+  const pattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"]+[^\s<>".,;:!?)'])|\*\*([^*\n]+)\*\*|\*(?=\S)([^*\n]+?)(?<=\S)\*/g;
   let out = '';
   let last = 0;
   let m;
@@ -555,7 +1028,8 @@ function renderInline(text) {
     out += escapeHtml(text.slice(last, m.index));
     if (m[1] !== undefined) out += link(m[2], escapeHtml(m[1]));
     else if (m[3] !== undefined) out += link(m[3], escapeHtml(m[3].replace(/^https?:\/\/(www\.)?/, '')));
-    else out += `<strong>${escapeHtml(m[4])}</strong>`;
+    else if (m[4] !== undefined) out += `<strong>${escapeHtml(m[4])}</strong>`;
+    else out += `<em>${escapeHtml(m[5])}</em>`;
     last = pattern.lastIndex;
   }
   return out + escapeHtml(text.slice(last));
@@ -598,6 +1072,10 @@ function contentToHtml(content) {
       if (listing) return listing;
       if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
         return `<ul>\n${lines.map((l) => `  <li>${renderInline(l.replace(/^\s*[-*]\s+/, ''))}</li>`).join('\n')}\n</ul>`;
+      }
+      if (lines.every((l) => /^\s*\d+[.)]\s+/.test(l))) {
+        const start = parseInt(lines[0], 10);
+        return `<ol${start > 1 ? ` start="${start}"` : ''}>\n${lines.map((l) => `  <li>${renderInline(l.replace(/^\s*\d+[.)]\s+/, ''))}</li>`).join('\n')}\n</ol>`;
       }
       if (lines.every((l) => /^(\s*#[\p{L}\p{N}_]+)+\s*$/u.test(l))) {
         return `<p class="hashtags">${escapeHtml(lines.join(' ').replace(/\s+/g, ' ').trim())}</p>`;
@@ -1186,8 +1664,9 @@ async function loadRows() {
 }
 
 async function main() {
-  const rows = await loadRows();
-  const posts = rowsToPosts(rows);
+  const rows = await loadDocs(await loadRows());
+  const folderPosts = await loadFolderPosts(process.env.GOOGLE_BLOG_FOLDER_ID, process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  const posts = rowsToPosts(rows, todayInTimeZone(), folderPosts);
   console.log(`Found ${posts.length} published posts`);
 
   const existing = countExistingPosts();
@@ -1216,6 +1695,11 @@ module.exports = {
   parseGvizResponse,
   valuesToRows,
   rowsToPosts,
+  loadDocs,
+  docMarkdownToContent,
+  docxToMarkdown,
+  fileToPost,
+  slugFromFileName,
   parseDate,
   normalizeSlug,
   normalizeImageUrl,

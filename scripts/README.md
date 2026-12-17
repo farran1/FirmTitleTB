@@ -14,7 +14,8 @@ One row per post. Row 1 holds the column names; the columns can be in any order.
 |-----------|----------|-------|
 | Title     | yes      | The headline Google shows. If it's just a label (lowercase, a repeat like "Development Update", or a closing without an address), the blog uses the post's first line as the headline instead. |
 | Slug      | yes      | The web address: `closing-costs-explained` becomes `/blog/closing-costs-explained`. Letters, numbers and dashes. Don't change it after publishing, or old links break. |
-| Content   | yes      | The post. A blank line starts a new paragraph. `**bold**`, `[link text](https://…)`, plain `https://` links, `## Heading` and `- ` bullet lines all work. |
+| Content   | yes*     | The post. A blank line starts a new paragraph. `**bold**`, `[link text](https://…)`, plain `https://` links, `## Heading` and `- ` bullet lines all work. *Not needed when the row has a Doc link.* |
+| Doc       | no       | Link to a Google Doc that holds the post. When it's filled in, the website reads the post from the Doc, keeping its headings, bold, italics, bullet and numbered lists and links, and ignores Content. The Doc's first line in the *Title* or *Heading 1* style becomes the headline. The Doc must be shared as *Anyone with the link → Viewer* (or, once the service account below is set up, shared with it). |
 | Date      | yes      | Publish date. A future date schedules the post: it goes live that morning. |
 | Published | yes      | Tick the checkbox (or type TRUE) to publish. Untick to take a post down. |
 | Excerpt   | no       | One or two sentences shown on the blog page and in Google and social previews. |
@@ -31,6 +32,47 @@ safety net, a run that would remove more than half the posts stops instead; if t
 is really what you want, use **Run workflow** with *Allow removing more than half
 of the live posts* ticked.
 
+## Long posts from Word (Scott's Blog)
+
+Long posts don't go in the sheet. Scott writes them in Word and saves them in Google Drive:
+
+- **Blog Posts** folder: drafts. Nothing here is published.
+- **Blog Posts → Publish** folder: every Word file (`.docx`) here is a live post.
+
+To publish, move the file into **Publish**. To take a post down, move it out. To fix a
+typo, open the file from Drive (or the synced folder), edit, save. Changes go live at the
+next hourly run.
+
+How the website reads a Word file:
+
+| Post detail | Comes from |
+|-------------|------------|
+| Headline    | The line in Word's **Title** style. Without one, the first short line. |
+| Web address | The file name: `Lady Bird Deed.docx` → `/blog/lady-bird-deed`. Don't rename a live post's file, or old links break. |
+| Date        | A date line right under the headline (`Dec 17, 2026`, optionally `· Scott`), which is then hidden. Without one, the day the file was added to Drive. A future date schedules the post. |
+| Formatting  | Heading 1/2/3 styles become headings, and a short bold line on its own becomes a heading too. Bold, italics, bullet and numbered lists and links are kept. Pictures are not. |
+| Category / author | *Scott's Blog* / *Scott Farrell*. |
+
+If a Word post and a sheet row have the same web address, the sheet post wins and the run
+shows a warning. A sheet row can also point at a Google Doc instead of using Content:
+put the Doc's link in a **Doc** column.
+
+### One-time setup for the Word folder
+
+1. Do **step 2** of the next section (the read-only service account), including
+   enabling the **Google Drive API**, and share the sheet with the service account.
+   Once the service account secret exists the sheet is read through it, so the sheet
+   *must* be shared with it or publishing stops.
+2. In Google Drive, create **Blog Posts**, and inside it **Publish**. Share **Blog
+   Posts** with the service account's email as a **Viewer** (Publish inherits it).
+3. Open **Publish** and copy the ID from the address bar (the part after
+   `/folders/`). In GitHub, add it as an Actions secret named `GOOGLE_BLOG_FOLDER_ID`.
+4. On Scott's computer, install **Google Drive for desktop** and sign in. Drive then
+   appears as a drive in Word's **Save As** window, so he can save straight into
+   **Blog Posts** without opening a browser.
+5. Run the workflow once (**Run workflow**) and check the run log for
+   `Found N published Word posts`.
+
 ## Who can write, edit and delete posts
 
 Anyone who can **edit the Google Sheet** can publish, change or delete posts, so the
@@ -42,13 +84,14 @@ sheet's sharing list is the access list. To keep that to Firm Title TB staff:
 2. **Let the website read the sheet privately** with a read-only Google service
    account, so drafts are never visible to the public:
    1. In [Google Cloud Console](https://console.cloud.google.com/), create (or pick)
-      a project and enable the **Google Sheets API**.
+      a project and enable the **Google Sheets API** and the **Google Drive API** (the Drive API lets it read posts kept in Google Docs).
    2. Under **IAM & Admin → Service Accounts**, create a service account (no roles
       needed). Open it, go to **Keys → Add key → Create new key → JSON**, and
       download the file.
    3. In the sheet, click **Share** and add the service account's email
       (`…@….iam.gserviceaccount.com`) as a **Viewer**. Viewer is read-only: the
-      website can never change the sheet.
+      website can never change the sheet. Do the same for the Drive folder that holds
+      the post Docs.
    4. In GitHub, go to **Settings → Secrets and variables → Actions** and add a
       secret named `GOOGLE_SERVICE_ACCOUNT_JSON` containing the whole JSON file.
       `GOOGLE_SHEET_ID` (and optionally `GOOGLE_SHEET_NAME`) stay as they are.
