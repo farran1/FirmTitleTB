@@ -242,3 +242,47 @@ test('sheets with only Title, Slug, Doc, Date and Published columns are recognis
   const posts = toPosts([{ Title: 'A post', Slug: 'a-post', Doc: '', Date: '2026-05-01', Published: true, __doc: { title: '', content: 'Body' } }]);
   assert.equal(posts[0].content, 'Body');
 });
+
+/* ---------------------------------------------------------------- Word files in the Publish folder */
+
+const fs = require('fs');
+const path = require('path');
+const SAMPLE_DOCX = fs.readFileSync(path.join(__dirname, 'fixtures', 'sample-post.docx'));
+
+test('a Word file keeps its Title, headings, bold, italics, lists and links', () => {
+  const md = blog.docxToMarkdown(SAMPLE_DOCX);
+  const post = blog.fileToPost({ name: 'Lady Bird Deed.docx', createdTime: '2026-12-10T15:00:00Z' }, md, '2026-12-20');
+  assert.equal(post.slug, 'lady-bird-deed');
+  assert.equal(post.title, 'The Ultimate Christmas Gift: Protect Your Florida Home');
+  assert.equal(post.date, '2026-12-17'); // from the date line under the title, which is removed
+  assert.equal(post.category, "Scott's Blog");
+  assert.doesNotMatch(post.content, /Dec 17, 2026/);
+  const html = blog.contentToHtml(post.content);
+  assert.match(html, /^<h2>The Gift That Doesn’t Fit Under the Tree<\/h2>/);
+  assert.match(html, /won’t need <em>wrapping paper<\/em>\. It’s a single page that keeps your home out of probate &amp; court\./);
+  assert.match(html, /<ol>\n  <li><strong>Time\.<\/strong> Probate often takes many months\.<\/li>\n  <li><strong>Cost\.<\/strong>/);
+  assert.match(html, /<h2>Check Your List Twice<\/h2>/);
+  assert.match(html, /<ul>\n  <li>Married\? Your spouse likely needs to sign\.<\/li>/);
+  assert.match(html, /<a href="https:\/\/firmtitletb.com\/">www.FirmTitleTB.com<\/a>/);
+});
+
+test('Word posts: file name gives the address, upload day the date, a future date schedules it', () => {
+  assert.equal(blog.slugFromFileName("Amendment 3 – Scott's Take.docx"), 'amendment-3-scotts-take');
+  const md = 'Why Amendment 3 Matters\n\nFirst paragraph.\n\nSecond paragraph.';
+  const post = blog.fileToPost({ name: 'Amendment 3.docx', createdTime: '2026-12-01T03:00:00Z' }, md, '2026-12-20');
+  assert.equal(post.title, 'Why Amendment 3 Matters'); // first short line when there's no Title style
+  assert.equal(post.date, '2026-11-30'); // Eastern time
+  assert.match(post.content, /^First paragraph/);
+  assert.equal(blog.fileToPost({ name: 'Later.docx' }, 'Later post\n\nJan 5, 2027\n\nBody text here.', '2026-12-20'), null);
+});
+
+test('a Word post never replaces a sheet post with the same address', () => {
+  const before = blog.warnings.length;
+  const posts = blog.rowsToPosts([row({ Slug: 'same' })].map((r) => ({ ...r, __order: Object.keys(r) })), '2026-06-01', [
+    { title: 'From Word', headline: 'From Word', slug: 'same', content: 'Word', date: '2026-05-02', excerpt: '', image: '', category: "Scott's Blog", author: 'Scott Farrell' },
+    { title: 'Only Word', headline: 'Only Word', slug: 'only-word', content: 'Word', date: '2026-05-03', excerpt: '', image: '', category: "Scott's Blog", author: 'Scott Farrell' },
+  ]);
+  assert.deepEqual(posts.map((p) => p.slug), ['only-word', 'same']);
+  assert.equal(posts[1].content, 'Hello');
+  assert.match(blog.warnings.slice(before).join('\n'), /same web address/);
+});

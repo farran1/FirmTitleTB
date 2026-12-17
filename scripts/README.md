@@ -23,10 +23,6 @@ One row per post. Row 1 holds the column names; the columns can be in any order.
 | Category  | no       | Topic filter on the blog page. If left blank, posts are sorted automatically into *Recent Closings*, *Tampa Bay Development*, *Firm News* or *Tips & Insights*. |
 | Author    | no       | Defaults to Firm Title TB. |
 
-**Long posts written in Word:** don't paste them into the sheet. Upload the Word file to
-Google Drive, open it with Google Docs (**File → Save as Google Docs**), and put that Doc's
-link in the **Doc** column. Edits to the Doc show on the site at the next hourly run.
-
 Closing posts that start with `CLOSED`, then an address line (the 📍 is optional), a `$price` line
 and a `beds | baths | sqft` line get a listing card and a price cover automatically.
 Posts without an Image get a branded cover built from the post.
@@ -35,6 +31,47 @@ Deleting a row, or unticking **Published**, removes the post on the next run. As
 safety net, a run that would remove more than half the posts stops instead; if that
 is really what you want, use **Run workflow** with *Allow removing more than half
 of the live posts* ticked.
+
+## Long posts from Word (Scott's Blog)
+
+Long posts don't go in the sheet. Scott writes them in Word and saves them in Google Drive:
+
+- **Blog Posts** folder: drafts. Nothing here is published.
+- **Blog Posts → Publish** folder: every Word file (`.docx`) here is a live post.
+
+To publish, move the file into **Publish**. To take a post down, move it out. To fix a
+typo, open the file from Drive (or the synced folder), edit, save. Changes go live at the
+next hourly run.
+
+How the website reads a Word file:
+
+| Post detail | Comes from |
+|-------------|------------|
+| Headline    | The line in Word's **Title** style. Without one, the first short line. |
+| Web address | The file name: `Lady Bird Deed.docx` → `/blog/lady-bird-deed`. Don't rename a live post's file, or old links break. |
+| Date        | A date line right under the headline (`Dec 17, 2026`, optionally `· Scott`), which is then hidden. Without one, the day the file was added to Drive. A future date schedules the post. |
+| Formatting  | Heading 1/2/3 styles become headings, and a short bold line on its own becomes a heading too. Bold, italics, bullet and numbered lists and links are kept. Pictures are not. |
+| Category / author | *Scott's Blog* / *Scott Farrell*. |
+
+If a Word post and a sheet row have the same web address, the sheet post wins and the run
+shows a warning. A sheet row can also point at a Google Doc instead of using Content:
+put the Doc's link in a **Doc** column.
+
+### One-time setup for the Word folder
+
+1. Do **step 2** of the next section (the read-only service account), including
+   enabling the **Google Drive API**, and share the sheet with the service account.
+   Once the service account secret exists the sheet is read through it, so the sheet
+   *must* be shared with it or publishing stops.
+2. In Google Drive, create **Blog Posts**, and inside it **Publish**. Share **Blog
+   Posts** with the service account's email as a **Viewer** (Publish inherits it).
+3. Open **Publish** and copy the ID from the address bar (the part after
+   `/folders/`). In GitHub, add it as an Actions secret named `GOOGLE_BLOG_FOLDER_ID`.
+4. On Scott's computer, install **Google Drive for desktop** and sign in. Drive then
+   appears as a drive in Word's **Save As** window, so he can save straight into
+   **Blog Posts** without opening a browser.
+5. Run the workflow once (**Run workflow**) and check the run log for
+   `Found N published Word posts`.
 
 ## Who can write, edit and delete posts
 
